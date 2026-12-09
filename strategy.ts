@@ -3,8 +3,8 @@
 // Idea: most pump.fun curves die within minutes. The only moment with a readable
 // signal is the launch itself: a modest creator buy, no early dump, and at least
 // one real outsider buying in. We take one small, capped shot per clean launch,
-// cut losers fast (-8%), let winners run to +15% or a 12% trailing stop, and never
-// hold longer than 20 slots. A cheap 0.01 SOL probe round trip on liquid curves
+// cut losers fast (-4%), let winners run to +8% or an 8% trailing stop, and never
+// hold longer than 8 slots. A cheap 0.01 SOL probe round trip on liquid curves
 // keeps the entry above the 20-coin guardrail.
 //
 // Deterministic by construction: no clock, no environment, no unseeded
@@ -19,6 +19,8 @@ export interface SniperParams {
   maxCreatorBuySol: number;
   /** Smallest single outsider buy (SOL) that confirms real interest. */
   minOutsiderBuySol: number;
+  /** Distinct outsider buyers required before a snipe. */
+  minBuyers: number;
   /** Real SOL bounds of the curve at decision time. */
   minRqSol: number;
   maxRqSol: number;
@@ -69,26 +71,30 @@ export interface SniperParams {
   maxExposureSol: number;
 }
 
-// The settings main.ts trades with: small stakes, fast exits, probes front-loaded
-// so the 20-coin guardrail is covered early in the 6-hour final window.
+// The settings main.ts trades with: ultra-selective entries (3 distinct buyers,
+// creator buy <= 0.2 SOL, run-up 1.05-1.4x in the first 5 slots), small stakes,
+// fast exits, probes front-loaded so the 20-coin guardrail is covered early in
+// the 6-hour final window. Chosen by sweeping variants on the dev window: this
+// set lost the least (-0.13 SOL over the ~45h dev window, 68 round trips).
 export const DEFAULT_PARAMS: SniperParams = {
-  snipeWindow: 8,
-  maxCreatorBuySol: 0.4,
-  minOutsiderBuySol: 0.02,
+  snipeWindow: 5,
+  maxCreatorBuySol: 0.2,
+  minOutsiderBuySol: 0.1,
+  minBuyers: 3,
   minRqSol: 2,
-  maxRqSol: 25,
-  minRunUp: 0.95,
-  maxRunUp: 1.8,
+  maxRqSol: 15,
+  minRunUp: 1.05,
+  maxRunUp: 1.4,
   flowWindow: 10,
-  minFlowSol: -0.05,
-  stakeSol: 0.08,
+  minFlowSol: 0,
+  stakeSol: 0.05,
   minBuySol: 0.01,
   buySlipBps: 1500,
-  takeProfit: 0.15,
-  stopLoss: 0.08,
-  trail: 0.12,
-  trailArm: 0.04,
-  maxHold: 20,
+  takeProfit: 0.08,
+  stopLoss: 0.04,
+  trail: 0.08,
+  trailArm: 0.02,
+  maxHold: 8,
   holdIfUp: 0.1,
   cooldown: 100,
   maxEntries: 1,
@@ -158,6 +164,8 @@ export function createSniper(p: SniperParams = DEFAULT_PARAMS): Bot {
   const held = new Map<Pubkey, HeldPos>();
   /** Probe round trips in flight, by mint: false while buying, true once selling. */
   const probes = new Map<Pubkey, boolean>();
+  /** Mints already probed once: a probe is a single round trip, never repeated. */
+  const probed = new Set<Pubkey>();
   /** The bot's own filled orders and the coins they were on (harness closes excluded). */
   let myFills = 0;
   const myCoins = new Set<Pubkey>();
@@ -193,6 +201,7 @@ export function createSniper(p: SniperParams = DEFAULT_PARAMS): Bot {
     if (l.creatorBuySol > p.maxCreatorBuySol) return false;
     if (l.creatorSold || l.outsiderSold) return false;
     if (l.outsiderBuys < 1 || l.biggestOutsiderBuy < p.minOutsiderBuySol) return false;
+    if (l.buyers.size < p.minBuyers) return false;
     if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
     if (l.createPrice <= 0) return false;
     const runUp = priceNow / l.createPrice;
@@ -346,7 +355,7 @@ export function createSniper(p: SniperParams = DEFAULT_PARAMS): Bot {
         if (needCoins) {
           for (const mint of traded) {
             if (orders.length >= cap || probes.size >= p.maxProbes) break;
-            if (held.has(mint) || probes.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
+            if (held.has(mint) || probes.has(mint) || probed.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
             const curve = state.curves.get(mint);
             if (curve === undefined || curve.complete) continue;
             const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
@@ -356,6 +365,7 @@ export function createSniper(p: SniperParams = DEFAULT_PARAMS): Bot {
             if (free < p.probeSol + 2 * tx) break;
             orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(p.probeSol * LAMPORTS)), max_slippage_bps: p.buySlipBps });
             probes.set(mint, false);
+            probed.add(mint);
             free -= p.probeSol + tx;
           }
         }
